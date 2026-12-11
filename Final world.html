@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>World hologram</title>
+<link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#06131f;--ink:#e8f6ff;--dim:#8fb3c7;--accent:#4fd8ff;--warm:#ffb347;color-scheme:dark;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+html{height:100%}
+body{height:100%;margin:0;background:var(--bg);color:var(--ink);font-family:"Chakra Petch",system-ui,sans-serif;overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none}
+#stage{position:relative;height:100%;overflow:hidden}
+canvas#c{position:absolute;inset:0;width:100%;height:100%;display:block}
+#hud{position:absolute;top:14px;left:16px;max-width:60vw}
+#hud h1{font-size:clamp(22px,5vw,30px);margin:0 0 8px;font-weight:600}
+#place{font-size:clamp(18px,4.5vw,24px);color:var(--warm);margin:0}
+#coords,#near{font-size:14px;color:var(--dim);margin:2px 0 0}
+#reticle{position:absolute;left:50%;top:50%;width:26px;height:26px;margin:-13px 0 0 -13px;border:1px solid var(--accent);border-radius:50%;opacity:.7;pointer-events:none}
+#reticle:after{content:"";position:absolute;left:11px;top:11px;width:4px;height:4px;border-radius:50%;background:var(--accent)}
+.lab{position:absolute;left:0;top:0;font-size:12px;color:var(--ink);white-space:nowrap;text-shadow:0 0 6px #06131f,0 0 3px #06131f;pointer-events:none;display:none}
+#hint{position:absolute;left:16px;right:16px;bottom:78px;text-align:center;color:var(--dim);font-size:14px;line-height:1.4}
+#toast{position:absolute;top:30%;left:0;right:0;text-align:center;font-size:clamp(22px,6vw,32px);color:var(--warm);opacity:0;transition:opacity .3s;pointer-events:none}
+#bar{position:absolute;left:0;right:0;bottom:0;display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:center;padding:0 16px 16px}
+#bar label{display:flex;align-items:center;gap:10px;font-size:14px;color:var(--dim)}
+#sens{width:110px;accent-color:#4fd8ff}
+button{padding:10px 18px;border-radius:22px;border:1px solid var(--accent);background:rgba(79,216,255,.1);color:var(--ink);font:600 15px "Chakra Petch",system-ui,sans-serif;cursor:pointer}
+button:hover,button:focus-visible{background:rgba(79,216,255,.25);outline:none}
+#pv{position:absolute;top:12px;right:12px;width:160px;height:120px;border:1px solid #25465c;border-radius:8px;overflow:hidden;display:none}
+#pv video,#pv canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+#pv video{opacity:.55}
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="c" aria-label="3D world globe"></canvas>
+  <div id="reticle"></div>
+  <div id="labels"></div>
+  <div id="hud"><h1>World hologram</h1><p id="place">Loading map...</p><p id="coords"></p><p id="near"></p></div>
+  <div id="pv"><video id="cam" playsinline muted></video><canvas id="ov" width="160" height="120"></canvas></div>
+  <div id="toast" aria-live="polite"></div>
+  <div id="hint">Drag to turn the globe, scroll to zoom. The ring in the centre reads the place under it.</div>
+  <div id="bar">
+    <label>Hand sensitivity <input type="range" id="sens" min="0.6" max="2.4" step="0.1" value="1.4"></label>
+    <button id="enable">Turn on hand control</button>
+  </div>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/topojson-client@3.1.0/dist/topojson-client.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js"></script>
+<script>
+const $=id=>document.getElementById(id), reduced=matchMedia("(prefers-reduced-motion: reduce)").matches;
+const stage=$("stage"), R=new THREE.WebGLRenderer({canvas:$("c"),antialias:true});
+R.setPixelRatio(Math.min(devicePixelRatio,2));
+const S=new THREE.Scene(); S.background=new THREE.Color(0x06131f);
+const C=new THREE.PerspectiveCamera(45,1,.05,100), CY=0x4fd8ff, AM=0xffb347;
+const root=new THREE.Group(), globe=new THREE.Group(); S.add(root); root.add(globe);
+const earth=new THREE.Mesh(new THREE.SphereGeometry(1,96,64),new THREE.MeshBasicMaterial({color:0x0a2a42}));
+globe.add(earth);
+S.add(new THREE.Mesh(new THREE.SphereGeometry(1.05,48,32),new THREE.MeshBasicMaterial({color:CY,transparent:true,opacity:.07,side:THREE.BackSide})));
+const sp=[]; for(let i=0;i<600;i++){const u=Math.random()*2-1,a=Math.random()*Math.PI*2,q=Math.sqrt(1-u*u),r=14+Math.random()*8; sp.push(r*q*Math.cos(a),r*u,r*q*Math.sin(a));}
+const sg=new THREE.BufferGeometry(); sg.setAttribute("position",new THREE.Float32BufferAttribute(sp,3));
+S.add(new THREE.Points(sg,new THREE.PointsMaterial({color:0x8fb3c7,size:.05})));
+
+// accurate positions: longitude 0 faces +X, 90 degrees east faces -Z (matches three.js sphere UVs)
+const D2R=Math.PI/180, ll=(lat,lon,r=1)=>new THREE.Vector3(r*Math.cos(lat*D2R)*Math.cos(lon*D2R),r*Math.sin(lat*D2R),-r*Math.cos(lat*D2R)*Math.sin(lon*D2R));
+const cities=[["New York",40.71,-74.01],["Los Angeles",34.05,-118.24],["Mexico City",19.43,-99.13],["Toronto",43.65,-79.38],["Vancouver",49.28,-123.12],["São Paulo",-23.55,-46.63],["Buenos Aires",-34.60,-58.38],["Lima",-12.05,-77.04],["Bogotá",4.71,-74.07],["Santiago",-33.45,-70.67],["London",51.51,-.13],["Paris",48.86,2.35],["Madrid",40.42,-3.70],["Berlin",52.52,13.40],["Rome",41.90,12.50],["Stockholm",59.33,18.07],["Kyiv",50.45,30.52],["Moscow",55.76,37.62],["Istanbul",41.01,28.98],["Reykjavik",64.15,-21.94],["Cairo",30.04,31.24],["Lagos",6.52,3.38],["Nairobi",-1.29,36.82],["Addis Ababa",9.03,38.74],["Johannesburg",-26.20,28.05],["Cape Town",-33.92,18.42],["Dubai",25.20,55.27],["Riyadh",24.71,46.68],["Tehran",35.69,51.39],["Karachi",24.86,67.01],["Delhi",28.61,77.21],["Mumbai",19.08,72.88],["Chennai",13.08,80.27],["Kolkata",22.57,88.36],["Dhaka",23.81,90.41],["Colombo",6.93,79.86],["Bangkok",13.76,100.50],["Hanoi",21.03,105.85],["Singapore",1.35,103.82],["Jakarta",-6.21,106.85],["Manila",14.60,120.98],["Hong Kong",22.32,114.17],["Beijing",39.90,116.41],["Shanghai",31.23,121.47],["Seoul",37.57,126.98],["Tokyo",35.68,139.69],["Perth",-31.95,115.86],["Sydney",-33.87,151.21],["Melbourne",-37.81,144.96],["Auckland",-36.85,174.76],["Honolulu",21.31,-157.86],["Anchorage",61.22,-149.90]];
+const cv3=cities.map(c=>ll(c[1],c[2],1.004));
+{const g=new THREE.BufferGeometry(); g.setAttribute("position",new THREE.Float32BufferAttribute(cv3.flatMap(v=>[v.x,v.y,v.z]),3));
+ globe.add(new THREE.Points(g,new THREE.PointsMaterial({color:AM,size:.022})));}
+const pool=[]; for(let i=0;i<12;i++){const d=document.createElement("div"); d.className="lab"; $("labels").appendChild(d); pool.push(d);}
+
+// real country shapes from Natural Earth (via world-atlas), painted onto a texture
+let fc=null;
+function inRing(x,y,r){let c=false;for(let i=0,j=r.length-1;i<r.length;j=i++){const a=r[i],b=r[j]; if((a[1]>y)!==(b[1]>y)&&x<(b[0]-a[0])*(y-a[1])/(b[1]-a[1])+a[0]) c=!c;} return c;}
+function countryAt(lon,lat){
+  for(const f of fc.features){const g=f.geometry, polys=g.type==="Polygon"?[g.coordinates]:g.coordinates;
+    for(const p of polys){ if(inRing(lon,lat,p[0])){ let hole=false; for(let k=1;k<p.length;k++) if(inRing(lon,lat,p[k])){hole=true;break;} if(!hole) return f.properties.name; } } }
+  return null;
+}
+function buildTexture(){
+  const W=innerWidth<700?2048:4096,H=W/2, cv=document.createElement("canvas"); cv.width=W; cv.height=H; const x=cv.getContext("2d");
+  x.fillStyle="#0a2a42"; x.fillRect(0,0,W,H);
+  x.strokeStyle="rgba(79,216,255,.14)"; x.lineWidth=1; x.beginPath();
+  for(let lo=-180;lo<=180;lo+=30){x.moveTo((lo+180)/360*W,0); x.lineTo((lo+180)/360*W,H);}
+  for(let la=-90;la<=90;la+=30){x.moveTo(0,(90-la)/180*H); x.lineTo(W,(90-la)/180*H);}
+  x.stroke();
+  const P=p=>[(p[0]+180)/360*W,(90-p[1])/180*H];
+  fc.features.forEach(f=>{const g=f.geometry, polys=g.type==="Polygon"?[g.coordinates]:g.coordinates;
+    polys.forEach(poly=>{
+      x.beginPath(); poly.forEach(r=>{r.forEach((p,i)=>{const q=P(p); i?x.lineTo(q[0],q[1]):x.moveTo(q[0],q[1]);}); x.closePath();});
+      x.fillStyle="#0f4a68"; x.fill("evenodd");
+      x.beginPath(); poly.forEach(r=>{r.forEach((p,i)=>{const q=P(p); (i&&Math.abs(p[0]-r[i-1][0])<180)?x.lineTo(q[0],q[1]):x.moveTo(q[0],q[1]);});});
+      x.strokeStyle="#4fd8ff"; x.lineWidth=W/2400; x.stroke();
+    });});
+  const t=new THREE.CanvasTexture(cv); t.anisotropy=R.capabilities.getMaxAnisotropy(); return t;
+}
+(async function loadMap(){
+  const urls=["https://cdn.jsdelivr.net/npm/world-atlas@2.0.2/countries-110m.json","https://unpkg.com/world-atlas@2.0.2/countries-110m.json"];
+  let t=null,err="";
+  for(const u of urls){try{const r=await fetch(u); if(!r.ok)throw new Error("HTTP "+r.status); t=await r.json(); break;}catch(e){err=e.message||String(e);}}
+  if(!t){$("place").textContent="Map data could not load ("+err+"). Check your internet connection or ad blocker."; return;}
+  try{
+    if(typeof topojson==="undefined") throw new Error("the topojson library is blocked");
+    fc=topojson.feature(t,t.objects.countries); earth.material=new THREE.MeshBasicMaterial({map:buildTexture()}); $("place").textContent="";
+  }catch(e){$("place").textContent="Map error: "+(e.message||e);}
+})();
+
+// view state
+let yaw=-Math.PI/2-20*D2R,yawT=yaw,pitch=.35,pitchT=.35,roll=0,rollT=0,zk=1,zkT=1,baseZ=3.4,drag=null,lastHand=-9,spin=!reduced,sens=1.4;
+const START={yaw:yawT,pitch:.35};
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+function resize(){const w=stage.clientWidth,h=stage.clientHeight; R.setSize(w,h,false); C.aspect=w/h; baseZ=w/h<1?5:3.4; C.updateProjectionMatrix();}
+addEventListener("resize",resize); resize();
+stage.addEventListener("pointerdown",e=>{if(e.target.closest("#bar"))return; drag={x:e.clientX,y:e.clientY};});
+addEventListener("pointermove",e=>{if(!drag)return; const g=.006*Math.max(.35,zk); yawT+=(e.clientX-drag.x)*g; pitchT=clamp(pitchT+(e.clientY-drag.y)*g,-1.45,1.45); drag={x:e.clientX,y:e.clientY};});
+addEventListener("pointerup",()=>{drag=null;});
+addEventListener("wheel",e=>{zkT=clamp(zkT+e.deltaY*.001,.4,1.6);});
+$("sens").oninput=e=>{sens=+e.target.value;};
+let tt=0; function toast(m){const e=$("toast"); e.textContent=m; e.style.opacity=1; clearTimeout(tt); tt=setTimeout(()=>e.style.opacity=0,1300);}
+
+// hand tracking: one hand turns and zooms, two hands spread to zoom, move to turn, twist to roll
+const dd=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y), ov=$("ov").getContext("2d");
+let prev=null,sm=null,two=null,gest="",gSince=0,gDone=false,gCool=0;
+function lose(){prev=null;sm=null;two=null;gest="";}
+function onHand(r){
+  ov.clearRect(0,0,160,120);
+  const L=r.multiHandLandmarks||[]; if(!L.length){lose();return;}
+  const now=performance.now()/1000; lastHand=now;
+  ov.fillStyle="#4fd8ff"; L.forEach(lm=>lm.forEach(p=>{ov.beginPath();ov.arc(p.x*160,p.y*120,2.5,0,6.3);ov.fill();}));
+  const pc=lm=>{let x=0,y=0; [0,5,9,13,17].forEach(i=>{x+=lm[i].x;y+=lm[i].y;}); return {x:1-x/5,y:y/5};};
+  const g=Math.max(.35,zk)*sens;
+  if(L.length>=2){
+    const c=L.slice(0,2).map(pc).sort((a,b)=>a.x-b.x), a=c[0], b=c[1];
+    const mx=(a.x+b.x)/2,my=(a.y+b.y)/2,d=Math.hypot(a.x-b.x,a.y-b.y),ang=Math.atan2(b.y-a.y,b.x-a.x);
+    if(two){
+      yawT+=(mx-two.mx)*4.5*g; pitchT=clamp(pitchT+(my-two.my)*3.5*g,-1.45,1.45);
+      rollT-=Math.atan2(Math.sin(ang-two.ang),Math.cos(ang-two.ang));
+      zkT=clamp(two.zk0*two.d0/Math.max(d,.05),.4,1.6);
+    } else two={zk0:zkT,d0:Math.max(d,.05)};
+    two.mx=mx;two.my=my;two.ang=ang; prev=null; sm=null; return;
+  }
+  two=null; const lm=L[0], p=pc(lm);
+  sm=sm?{x:sm.x+(p.x-sm.x)*.5,y:sm.y+(p.y-sm.y)*.5}:p;
+  const ext=[[8,6],[12,10],[16,14],[20,18]].map(([a,b])=>dd(lm[a],lm[0])>dd(lm[b],lm[0])*1.08), n=ext.filter(Boolean).length;
+  const gs=n===0?"fist":(ext[0]&&ext[1]&&!ext[2]&&!ext[3])?"peace":"";
+  const pinch=dd(lm[4],lm[8])/(dd(lm[0],lm[9])||1)<.28;
+  if(prev&&gs!=="fist"){yawT+=(sm.x-prev.x)*4.5*g; pitchT=clamp(pitchT+(sm.y-prev.y)*3.5*g,-1.45,1.45);}
+  prev={x:sm.x,y:sm.y}; zkT=pinch?.55:1;
+  if(gs!==gest){gest=gs;gSince=now;gDone=false;}
+  else if(gs&&!gDone&&!pinch&&now-gSince>.6&&now>gCool){gDone=true;gCool=now+1;
+    if(gs==="fist"){spin=!spin; toast(spin?"Auto spin on":"Auto spin off");}
+    else{yawT=START.yaw;pitchT=START.pitch;rollT=0;zkT=1; toast("View reset");}}
+}
+async function startHands(){
+  const btn=$("enable"),hint=$("hint"); btn.textContent="Starting camera...";
+  try{
+    const v=$("cam"); v.srcObject=await navigator.mediaDevices.getUserMedia({video:{width:640,height:480,facingMode:"user"}});
+    await v.play(); $("pv").style.display="block";
+    const hands=new Hands({locateFile:f=>"https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/"+f});
+    hands.setOptions({maxNumHands:2,modelComplexity:1,minDetectionConfidence:.5,minTrackingConfidence:.5});
+    hands.onResults(onHand); hint.textContent="Loading hand model, this can take 10 to 20 seconds...";
+    await hands.initialize(); btn.style.display="none";
+    hint.textContent="One hand: move an open palm to turn, pinch to zoom, fist to pause spin, two fingers to reset. Two hands: spread to zoom, move to turn, twist to roll.";
+    (async function pump(){try{if(v.readyState>=2)await hands.send({image:v});}catch(err){hint.textContent="Tracking error: "+(err.message||err);} requestAnimationFrame(pump);})();
+  }catch(e){btn.style.display=""; btn.textContent="Failed: "+(e&&e.message||e)+" (tap to retry)";}
+}
+$("enable").onclick=startHands;
+
+const rc=new THREE.Raycaster(), v3=new THREE.Vector3(), clock=new THREE.Clock(); let readT=0;
+const fmt=(v,p,n)=>Math.abs(v).toFixed(1)+"°"+(v>=0?p:n);
+function readout(){
+  rc.setFromCamera(new THREE.Vector2(0,0),C); const hit=rc.intersectObject(earth)[0];
+  if(!hit){$("place").textContent=fc?"Open space":$("place").textContent; $("coords").textContent=""; $("near").textContent=""; return;}
+  const l=earth.worldToLocal(hit.point.clone()), lat=Math.asin(clamp(l.y,-1,1))/D2R, lon=Math.atan2(-l.z,l.x)/D2R;
+  $("coords").textContent=fmt(lat,"N","S")+", "+fmt(lon,"E","W");
+  if(fc){$("place").textContent=countryAt(lon,lat)||"Ocean";}
+  let best=0,bd=1e9; cities.forEach((c,i)=>{const a=(c[1]-lat)*D2R,b=(c[2]-lon)*D2R,h=Math.sin(a/2)**2+Math.cos(lat*D2R)*Math.cos(c[1]*D2R)*Math.sin(b/2)**2,d=12742*Math.asin(Math.min(1,Math.sqrt(h))); if(d<bd){bd=d;best=i;}});
+  $("near").textContent="Nearest city: "+cities[best][0]+", "+Math.round(bd).toLocaleString()+" km";
+}
+(function loop(){
+  const dt=clock.getDelta(), now=performance.now()/1000;
+  if(spin&&!drag&&now-lastHand>1.5) yawT+=dt*.08;
+  yaw+=(yawT-yaw)*.12; pitch+=(pitchT-pitch)*.12; roll+=(rollT-roll)*.12; zk+=(zkT-zk)*.1;
+  globe.rotation.set(pitch,yaw,0); root.rotation.z=roll; C.position.set(0,0,baseZ*zk); C.lookAt(0,0,0);
+  R.render(S,C); root.updateMatrixWorld(true);
+  if((readT+=dt)>.2){readT=0; readout();}
+  const cand=[]; cv3.forEach((c,i)=>{v3.copy(c).applyMatrix4(globe.matrixWorld); if(v3.dot(C.position.clone().sub(v3))<=0)return; const q=v3.clone().project(C), d=Math.hypot(q.x,q.y); if(d<.6) cand.push([d,i,q]);});
+  cand.sort((a,b)=>a[0]-b[0]); const w=stage.clientWidth,h=stage.clientHeight;
+  pool.forEach((el,k)=>{const c=cand[k]; if(!c){el.style.display="none";return;} el.style.display="block"; el.textContent=cities[c[1]][0]; el.style.transform="translate("+((c[2].x+1)/2*w+7)+"px,"+((1-c[2].y)/2*h-8)+"px)";});
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
